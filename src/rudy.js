@@ -1,7 +1,8 @@
 import React, { Component } from 'react';
 import { JSHINT } from 'jshint';
 
-import { debounce, queryString } from './util';
+import { debounce } from './util';
+import store from './store';
 
 import Editor from './editor';
 import './rudy.css'
@@ -43,7 +44,8 @@ class Rudy extends Component {
       'codeChangeHandler',
       'createNewSketch',
       'cloneCurrentSketch',
-      'loadSketch',
+      'loadLevel',
+      'openFromLocation',
       'refreshFrame'
     ].forEach(name => this[name] = this[name].bind(this))
     
@@ -57,22 +59,11 @@ class Rudy extends Component {
   }
   
   componentDidMount() {
-    let queryGistClone = this.getQueryGistId();
+    // the sketch (if any) is in the link: see store.js
+    this.openFromLocation();
     
-    if (queryGistClone !== undefined) {
-      this.cloneFromGist(queryGistClone, {type: 'p5'});
-      return;
-    }
-    
-    let sketchId = this.getUrlSketchId();
-    
-    if (sketchId !== undefined) {
-      this.loadSketch(sketchId);
-    }
-    
-    window.onpopstate = (event) => {
-      this.loadSketch(this.getUrlSketchId());
-    }
+    // Back / Forward, or a different link pasted into the address bar
+    window.onpopstate = this.openFromLocation;
   }
   
   normalView() {
@@ -101,7 +92,7 @@ class Rudy extends Component {
           showExpressionEvaluation={this.state.showExpressionEvaluation}
           setHighlightEvaluatedExpressions={this.setHighlightEvaluatedExpressions}
           highlightEvaluatedExpressions={this.state.highlightEvaluatedExpressions}
-          loadSketch={this.loadSketch}
+          loadSketch={this.loadLevel}
           cloneCurrentSketch={this.cloneCurrentSketch}
           extra={this.state.extra}
           everSolved={this.state.everSolved}
@@ -130,30 +121,29 @@ class Rudy extends Component {
     return (
       <div className="app">
       {this.state.loadingError
-        ? <p>Failed to load sketch... Try a <a className="link" onClick={() => this.createNewSketch({type: 'rudy', level: 1})}>new sketch</a>?</p>
+        ? <p>Failed to load sketch... {this.state.loadingError} Try a <a className="link" onClick={() => this.createNewSketch({type: 'rudy', level: 1})}>new sketch</a>?</p>
         : <p>Loading sketch...</p> }
       </div>
     )
   }
   
   freshPageView() {
-    let level = Number(window.location.hash.substr(1) || 1)
-    if (isNaN(level)) {
-      level = 1;
-    }
+    let level = store.parseLocation().level;
+    let last = store.lastLink();
     
     return (
       <div className="app homepage">
         <h1>Rudy the Red Dot</h1>
         <a className="link" onClick={() => this.createNewSketch({type: 'rudy', level: level})}>Start puzzles at level {level} &raquo;</a>
         <a className="link" onClick={() => this.createNewSketch({type: 'p5'})}>Create p5.js playground &raquo;</a>
+        {last ? <a className="link" href={last}>Continue where you left off &raquo;</a> : null}
       </div>
     );
   }
   
   render() {
     if (this.state.sketchId === null) {
-      if (this.getUrlSketchId() !== undefined || this.getQueryGistId() !== undefined) {
+      if (store.parseLocation().kind !== 'home') {
         return this.loadingView()
       } else {
         return this.freshPageView();        
@@ -169,117 +159,99 @@ class Rudy extends Component {
   
   _canvasParent: null
   
-  async updateStateFromResponse(response) {
-    let res = await response;
-    if (res.status !== 200) {
+  // Open a sketch: {code, extra}, or a promise of one. pushHistory adds a history
+  // entry (a new sketch, another level); without it the current entry is reused
+  // (a sketch arriving by link, or Back / Forward).
+  async openSketch(sketch, pushHistory) {
+    try {
+      sketch = await sketch;
+      // force a save if there's one pending
+      if (this.saveSoon.cancel && this.saveSoon.cancel()) {
+        await this.doSave(false, pushHistory);
+      }
+      let url = window.location.pathname + await store.hashFor(sketch);
+      if (pushHistory) {
+        window.history.pushState(null, '', url);
+      } else {
+        window.history.replaceState(null, '', url);
+      }
+      let saveSoon = this.saveSoon;
+      this.saveSoon = () => {};
+      this.setState({
+        sketchId: 'link',
+        extra: sketch.extra,
+        executionSpeed: sketch.extra && sketch.extra.executionSpeed !== undefined ? sketch.extra.executionSpeed : this.state.executionSpeed,
+        loadedCode: sketch.code,
+        loadingError: null,
+        everSolved: false
+      }, () => {
+        this.refreshFrame();
+        this._editor.setCode(sketch.code);
+        this.saveSoon = saveSoon;
+      });
+    } catch (err) {
       this.setState({
         sketchId: null,
-        loadingError: `Error ${res.status}: ${res.statusText}`
-      });      
+        loadingError: String((err && err.message) || err)
+      });
+    }
+  }
+  
+  // Show whatever the address bar asks for: a sketch, a gist to copy, or the home page.
+  openFromLocation() {
+    let where = store.parseLocation();
+    if (this.state.controllerState !== 'stopped') {
+      this.stop();
+    }
+    if (where.kind === 'gist') {
+      this.cloneFromGist(where.gist);
+    } else if (where.kind === 'sketch') {
+      this.openSketch(store.sketchFromLocation(), false);
     } else {
-      let json = await res.json();
-      if (json.status === 'ok') {
-        // force a save if there's one pending
-        if (this.saveSoon.cancel && this.saveSoon.cancel()) {
-          await this.doSave();
-        }
-        let url = `/edit/${json.sketchId}`;
-        if (window.location.pathname !== url) {
-          window.history.pushState(json, null, url);
-        }
-        let saveSoon = this.saveSoon;
-        this.saveSoon = () => {};
-        this.setState({
-          sketchId: json.sketchId,
-          extra: json.extra,
-          executionSpeed: json.extra && json.extra.executionSpeed !== undefined ? json.extra.executionSpeed : this.state.executionSpeed,
-          loadedCode: json.code,
-          loadingError: null,
-          everSolved: false
-        }, () => {
-          this.refreshFrame();
-          this._editor.setCode(json.code);
-          this.saveSoon = saveSoon;
-        });
-      } else {
-        this.setState({
-          sketchId: null,
-          loadingError: `Error ${json.status}: ${json.err}`
-        });
+      if (this.saveSoon.cancel && this.saveSoon.cancel()) {
+        this.doSave(false, false);
       }
+      this.setState({ sketchId: null, loadingError: null, saveState: 'saved' });
     }
   }
   
   createNewSketch(extra) {
-    this.updateStateFromResponse(fetch(`/api/new?${queryString({
-      extra: JSON.stringify(Object.assign({}, extra, {executionSpeed: this.state.executionSpeed})),
-    })}`));
+    this.openSketch(store.newSketch(Object.assign({}, extra, {executionSpeed: this.state.executionSpeed})), true);
   }
   
+  // Used by "Advance": go to another level, keeping what was written for this one.
   cloneCurrentSketch(extra) {
-    this.updateStateFromResponse(fetch(`/api/new?${queryString({
-      extra: JSON.stringify(Object.assign({}, extra, {executionSpeed: this.state.executionSpeed})),
-      cloneCode: this.state.sketchId
-    })}`));
+    this.loadLevel(extra.level);
   }
   
-  cloneFromGist(gistId, extra) {
-    this.updateStateFromResponse(fetch(`/api/new?${queryString({
-      extra: JSON.stringify(Object.assign({}, extra, {executionSpeed: this.state.executionSpeed})),
-      cloneGist: gistId
-    })}`));
+  cloneFromGist(gist) {
+    this.openSketch(store.gistSketch(gist, this.state.executionSpeed), false);
   }
 
-  loadSketch(sketchId) {
-    this.updateStateFromResponse(fetch(`/api/read?id=${sketchId}`))
-  }
-  
-  getUrlSketchId() {
-    let pathComponents = window.location.pathname.split('/')
-    if (pathComponents[1] === 'edit' && pathComponents[2] !== undefined) {
-      return pathComponents[2];
+  async loadLevel(level) {
+    if (this.saveSoon.cancel) {
+      this.saveSoon.cancel();
     }
-    return undefined;
-  }
-  
-  getQueryGistId() {
-    let query = new Map(window.location.search.substr(1).split('&').map(v => v.split('=')))
-    if (query.has('cloneGist')) {
-      return query.get('cloneGist');
-    }
+    await this.doSave();
+    this.openSketch(store.levelSketch(Number(level), this._editor.currentCode(), this.state.executionSpeed), true);
   }
   
   noteErrors(errors) {
-    fetch(new Request(`/api/error?${queryString({
-      clientId: this.state.clientId,
-      sketchId: this.state.sketchId,
-      extra: JSON.stringify(Object.assign({}, this._toolbar.extra(), {executionSpeed: this.state.executionSpeed}))
-    })}`, {
-      method: 'POST',
-      body: JSON.stringify({code: this._editor.currentCode(), errors})
-    }));
+    // lint errors used to be logged on the server; there is no server to log to now.
   }
   
-  async doSave(asVersion) {
-    // console.log("Saving!");
-    let code = this._editor.currentCode();
-    let url = `/api/save?${queryString({
-      clientId: this.state.clientId,
-      sketchId: this.state.sketchId,
-      saveVersion: asVersion ? "true" : "false",
-      extra: JSON.stringify(Object.assign({}, this._toolbar.extra(), {executionSpeed: this.state.executionSpeed}))
-    })}`
+  // Saving puts the sketch in the address bar (and in the browser's storage, so
+  // each level's code can be found again). asVersion is no longer used: the
+  // server kept a version per run, links do not.
+  async doSave(asVersion, updateUrl = true) {
+    if (! this._editor || ! this._toolbar) {
+      return;
+    }
     try {
-      let response = await fetch(new Request(url, {
-        method: 'POST',
-        body: code
-      }));
-      let json = await response.json()
-      if (! json.status || json.status !== 'ok') {
-        this.setState({saveState: 'error'});
-        // console.log(json);
-        return;
-      }      
+      await store.save({
+        code: this._editor.currentCode(),
+        extra: Object.assign({}, this._toolbar.extra(), {executionSpeed: this.state.executionSpeed})
+      }, updateUrl);
     } catch (err) {
       this.setState({saveState: 'error'});
       console.log("Error saving!", err);

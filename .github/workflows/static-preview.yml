@@ -1,0 +1,43 @@
+# Builds the link-based ("static") Rudy and publishes it to the gh-pages branch,
+# which GitHub Pages can serve at https://zamfi.github.io/rudy-dot/.
+# One-time setup: repo Settings -> Pages -> "Deploy from a branch" -> gh-pages, / (root).
+name: Publish static Rudy
+
+on:
+  push:
+    branches: [static]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: static-preview
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install
+        run: |
+          # package-lock.json points at the JS-Interpreter fork over ssh; fetch it over https instead
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          npm ci --no-audit --no-fund
+      - name: Build
+        run: npm run build
+        env:
+          CI: false # don't fail the build on lint warnings
+      - name: Publish to gh-pages
+        run: |
+          cd build
+          touch .nojekyll
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Static Rudy built from ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
